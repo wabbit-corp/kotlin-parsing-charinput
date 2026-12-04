@@ -453,14 +453,18 @@ class SeekableFileCharInput<out Span>(
         column = cp.col
         tailLine = cp.line
         tailCol = cp.col
-        // Decode forward incrementally so replay works even across > charCapacity from checkpoint.
+        // Decode forward incrementally so replay works even across > charCapacity from checkpoint,
+        // preserving mark.capAbs whenever [mark.capAbs .. mark.abs] fits in charCapacity.
         var remain = mark.abs - cp.charAbs
         lastCapAbs = cp.charAbs
         while (remain > 0L) {
             if (head >= tail) {
-                lastCapAbs = baseAbs + head
-                require(ensure(1) && head < tail) {
-                    "Cannot reconstruct to requested mark; file truncated or decoder underflow."
+                lastCapAbs = minOf(baseAbs + head, mark.capAbs)
+                if (!ensure(1) || head >= tail) {
+                    lastCapAbs = baseAbs + head
+                    require(ensure(1) && head < tail) {
+                        "Cannot reconstruct to requested mark; file truncated or decoder underflow."
+                    }
                 }
             }
             when (val c = buf[head++]) {
@@ -542,6 +546,11 @@ class SeekableFileCharInput<out Span>(
     override fun capture(): Span {
         val startAbs = lastCapAbs
         val endAbs = index
+        if (spanFactory.hasRawText || spanFactory.hasTextMetrics) {
+            require(startAbs >= baseAbs) {
+                "Capture boundary expired (outside buffer); increase charCapacity or release prefix earlier."
+            }
+        }
         val raw = if (spanFactory.hasRawText) buildString(startAbs, endAbs) else null
         val metrics =
             if (spanFactory.hasTextMetrics) TextSpanMetrics.of(raw ?: buildString(startAbs, endAbs))

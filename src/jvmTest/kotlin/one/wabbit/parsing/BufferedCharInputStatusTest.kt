@@ -283,6 +283,31 @@ class BufferedCharInputStatusTest {
                 assertEquals(4L, input.index)
                 assertEquals('e', input.current)
             }
+
+            // Reset to expired mark whose capture boundary (offset 2) precedes mark (offset 5) preserves capture() == "cde"
+            FileChannel.open(tempLong, StandardOpenOption.READ).use { ch ->
+                val input =
+                    CharInput.seekable(
+                        channel = ch,
+                        charset = StandardCharsets.UTF_8,
+                        spanFactory = TextAndPosSpan.spanLike,
+                        charCapacity = 4,
+                        byteBufferSize = 16,
+                    )
+                repeat(2) { input.advance() }
+                input.releaseUnmarkedPrefix() // capAbs = 2
+                repeat(3) { input.advance() } // index = 5 ('f')
+                val markAt5 = input.mark()
+                input.releaseMark(markAt5)
+                repeat(4) {
+                    input.advance()
+                    input.releaseUnmarkedPrefix()
+                }
+                input.reset(markAt5)
+                assertEquals(5L, input.index)
+                assertEquals('f', input.current)
+                assertEquals("cde", input.capture().raw)
+            }
         } finally {
             Files.deleteIfExists(tempLong)
         }
