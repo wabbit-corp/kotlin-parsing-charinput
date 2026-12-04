@@ -155,7 +155,7 @@ class StreamingCharInput<out Span>(
 
     private fun compact() {
         val minProtected = earliestProtectedAbs()
-        val drop = (minProtected - baseAbs).toInt().coerceAtLeast(0)
+        val drop = (minProtected - baseAbs).toInt().coerceIn(0, head)
         if (drop <= 0) return
         System.arraycopy(buf, drop, buf, 0, tail - drop)
         head -= drop

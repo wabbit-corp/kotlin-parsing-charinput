@@ -256,6 +256,37 @@ class BufferedCharInputStatusTest {
             Files.deleteIfExists(temp)
         }
 
+        // Expired mark > charCapacity from checkpoint replays cleanly without negative arraycopy
+        val tempLong = Files.createTempFile("charinput-seekable-expired-replay", ".txt")
+        try {
+            Files.write(tempLong, "abcdefghij".toByteArray(StandardCharsets.UTF_8))
+            FileChannel.open(tempLong, StandardOpenOption.READ).use { ch ->
+                val input =
+                    CharInput.seekable(
+                        channel = ch,
+                        charset = StandardCharsets.UTF_8,
+                        spanFactory = TextAndPosSpan.spanLike,
+                        charCapacity = 4,
+                        byteBufferSize = 16,
+                    )
+                repeat(4) {
+                    input.advance()
+                    input.releaseUnmarkedPrefix()
+                }
+                val markAt4 = input.mark()
+                input.releaseMark(markAt4)
+                repeat(4) {
+                    input.advance()
+                    input.releaseUnmarkedPrefix()
+                }
+                input.reset(markAt4)
+                assertEquals(4L, input.index)
+                assertEquals('e', input.current)
+            }
+        } finally {
+            Files.deleteIfExists(tempLong)
+        }
+
         // Overflow safety for peekStatus / peek / peekOrNull with Int.MAX_VALUE
         for (cursor in listOf(
             CharInput.ring(StringReader("ab"), TextAndPosSpan.spanLike, capacity = 4),

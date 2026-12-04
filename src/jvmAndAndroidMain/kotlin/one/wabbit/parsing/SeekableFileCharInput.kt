@@ -307,7 +307,7 @@ class SeekableFileCharInput<out Span>(
 
     private fun compact() {
         val minProtected = earliestProtectedAbs()
-        val drop = (minProtected - baseAbs).toInt().coerceAtLeast(0)
+        val drop = (minProtected - baseAbs).toInt().coerceIn(0, head)
         if (drop <= 0) return
         System.arraycopy(buf, drop, buf, 0, tail - drop)
         head -= drop
@@ -453,13 +453,16 @@ class SeekableFileCharInput<out Span>(
         column = cp.col
         tailLine = cp.line
         tailCol = cp.col
-        // Decode forward until we can position to mark.abs
-        val toAdvance = (mark.abs - baseAbs).toInt()
-        require(ensure(toAdvance + 1) && (tail - head) >= toAdvance) {
-            "Cannot reconstruct to requested mark; file truncated or decoder underflow."
-        }
-        var remain = (mark.abs - baseAbs).toInt()
-        while (remain > 0) {
+        // Decode forward incrementally so replay works even across > charCapacity from checkpoint.
+        var remain = mark.abs - cp.charAbs
+        lastCapAbs = cp.charAbs
+        while (remain > 0L) {
+            if (head >= tail) {
+                lastCapAbs = baseAbs + head
+                require(ensure(1) && head < tail) {
+                    "Cannot reconstruct to requested mark; file truncated or decoder underflow."
+                }
+            }
             when (val c = buf[head++]) {
                 '\r' -> {
                     line += 1
@@ -480,6 +483,10 @@ class SeekableFileCharInput<out Span>(
             }
             remain--
         }
+        lastCapAbs = mark.capAbs
+        lastCapLine = mark.capLine
+        lastCapCol = mark.capCol
+        lastConsumedWasCr = mark.lastWasCr
         current =
             if (head < tail) {
                 buf[head]
@@ -488,11 +495,6 @@ class SeekableFileCharInput<out Span>(
             } else {
                 EOB
             }
-
-        lastCapAbs = mark.capAbs
-        lastCapLine = mark.capLine
-        lastCapCol = mark.capCol
-        lastConsumedWasCr = mark.lastWasCr
     }
 
     private fun buildString(startAbs: Long, endAbs: Long): String {
