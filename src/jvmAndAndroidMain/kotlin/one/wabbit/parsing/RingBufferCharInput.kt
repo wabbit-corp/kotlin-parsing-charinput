@@ -52,7 +52,7 @@ class RingBufferCharInput<out Span>(
     // Weakly track active marks so compaction doesn't drop their region
     private val activeMarks: WeakHashMap<Mark, Long> = WeakHashMap()
 
-    private data class Mark(
+    private class Mark(
         val abs: Long,
         val line: Long,
         val col: Long,
@@ -220,6 +220,12 @@ class RingBufferCharInput<out Span>(
         val m = Mark(this.index, line, column, lastCapAbs, lastCapLine, lastCapCol)
         activeMarks[m] = m.abs
         return m
+    }
+
+    override fun releaseMark(mark: CharInput.Mark) {
+        if (mark is Mark) {
+            activeMarks.remove(mark)
+        }
     }
 
     override fun reset(mark: CharInput.Mark) {

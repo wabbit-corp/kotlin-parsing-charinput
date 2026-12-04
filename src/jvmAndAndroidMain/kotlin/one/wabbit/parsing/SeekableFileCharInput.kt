@@ -73,7 +73,7 @@ class SeekableFileCharInput<out Span>(
                 else -> CursorStatus.BufferExhausted(charCapacity, earliestProtectedAbs())
             }
 
-    private data class Mark(
+    private class Mark(
         val abs: Long,
         val line: Long,
         val col: Long,
@@ -192,6 +192,12 @@ class SeekableFileCharInput<out Span>(
             if (produced == 0 && res.isUnderflow && !eofBytes) {
                 // Not enough bytes to produce a char; read more
                 byteBuf.compact()
+                if (!byteBuf.hasRemaining()) {
+                    // Byte buffer is completely full yet decoder still needs more bytes for a single character!
+                    byteBuf.flip()
+                    bufferExhausted = true
+                    break
+                }
                 val read = channel.read(byteBuf)
                 if (read < 0) eofBytes = true else bytesReadTotal += read.toLong()
                 byteBuf.flip()
@@ -354,6 +360,12 @@ class SeekableFileCharInput<out Span>(
         val m = Mark(this.index, line, column, lastCapAbs, lastCapLine, lastCapCol)
         activeMarks[m] = m.abs
         return m
+    }
+
+    override fun releaseMark(mark: CharInput.Mark) {
+        if (mark is Mark) {
+            activeMarks.remove(mark)
+        }
     }
 
     override fun reset(mark: CharInput.Mark) {

@@ -489,6 +489,13 @@ abstract class CharInput<out Span> {
     abstract fun capture(mark: Mark): Span
 
     /**
+     * Release an explicit [mark] that is no longer needed (for example on an early parse exit)
+     * without capturing a span, allowing bounded buffers to compact past [mark]. No-op for
+     * in-memory inputs.
+     */
+    open fun releaseMark(mark: Mark): Unit = Unit
+
+    /**
      * Capture a span from the previous unmarked capture boundary to the current cursor, then move
      * that boundary to the current cursor.
      */

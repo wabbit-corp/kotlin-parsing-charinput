@@ -48,7 +48,7 @@ class StreamingCharInput<out Span>(
                 else -> CursorStatus.BufferExhausted(capacity, earliestProtectedAbs())
             }
 
-    private data class Mark(
+    private class Mark(
         val abs: Long,
         val line: Long,
         val col: Long,
@@ -220,6 +220,12 @@ class StreamingCharInput<out Span>(
         val m = Mark(this.index, line, column, lastCapAbs, lastCapLine, lastCapCol)
         activeMarks[m] = m.abs
         return m
+    }
+
+    override fun releaseMark(mark: CharInput.Mark) {
+        if (mark is Mark) {
+            activeMarks.remove(mark)
+        }
     }
 
     override fun reset(mark: CharInput.Mark) {

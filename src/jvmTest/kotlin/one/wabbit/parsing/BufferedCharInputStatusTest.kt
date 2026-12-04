@@ -165,6 +165,55 @@ class BufferedCharInputStatusTest {
             Files.deleteIfExists(temp)
         }
     }
+
+    @Test
+    fun seekableTerminatesInsteadOfHangingWhenByteBufferSmallerThanMultibyteSequence() {
+        val temp = Files.createTempFile("charinput-seekable-euro", ".txt")
+        try {
+            // 'a' (1 byte) + '€' (3 UTF-8 bytes) with byteBufferSize = 2
+            Files.write(temp, "a\u20AC".toByteArray(StandardCharsets.UTF_8))
+            FileChannel.open(temp, StandardOpenOption.READ).use { ch ->
+                val input =
+                    CharInput.seekable(
+                        channel = ch,
+                        charset = StandardCharsets.UTF_8,
+                        spanFactory = TextAndPosSpan.spanLike,
+                        charCapacity = 16,
+                        byteBufferSize = 2,
+                    )
+                assertEquals(CursorStatus.Available, input.status)
+                assertEquals('a', input.current)
+                input.advance()
+                assertIs<CursorStatus.BufferExhausted>(input.status)
+            }
+        } finally {
+            Files.deleteIfExists(temp)
+        }
+    }
+
+    @Test
+    fun distinctMarksAtSamePositionDoNotCollideInActiveMarkTracking() {
+        val input = CharInput.ring(StringReader("a\nb\nc"), TextAndPosSpan.spanLike, capacity = 4)
+        input.use {
+            val callerMark = input.mark()
+            val parserMark = input.mark()
+            input.advance()
+            input.capture(parserMark) // removes parserMark, must NOT remove callerMark!
+            input.releaseUnmarkedPrefix()
+            // callerMark still pins offset 0 so resetting to it succeeds!
+            input.reset(callerMark)
+            assertEquals(0L, input.index)
+            assertEquals('a', input.current)
+
+            // Releasing callerMark allows full compaction across the rest of the stream
+            input.releaseMark(callerMark)
+            while (input.status == CursorStatus.Available) {
+                input.advance()
+                input.releaseUnmarkedPrefix()
+            }
+            assertEquals(CursorStatus.EndOfInput, input.status)
+        }
+    }
 }
 
 private inline fun <T : CharInput<*>, R> T.use(block: (T) -> R): R =
