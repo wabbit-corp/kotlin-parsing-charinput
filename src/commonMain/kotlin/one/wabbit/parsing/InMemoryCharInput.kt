@@ -18,6 +18,7 @@ class InMemoryCharInput<out Span>(val input: String, private val spanFactory: Sp
     override var index: Long = 0L
     override var line: Long = 1L
     override var column: Long = 1L
+    private var lastConsumedWasCr: Boolean = false
 
     override fun close() {
         // nothing to close
@@ -35,52 +36,56 @@ class InMemoryCharInput<out Span>(val input: String, private val spanFactory: Sp
 
     override fun ensure(n: Int): Boolean {
         if (n <= 0) return true
-        return (index + n - 1) < length
+        return (index + n.toLong() - 1L) < length
     }
 
-    override fun peek(index: Int): Char =
-        if (index >= 0 && this.index + index < length) {
-            input[(this.index + index).toInt()]
-        } else {
-            EOB
-        }
+    override fun peek(index: Int): Char {
+        if (index < 0) return EOB
+        val target = this.index + index.toLong()
+        return if (target < length) input[target.toInt()] else EOB
+    }
 
-    override fun peekOrNull(index: Int): Char? =
-        if (index >= 0 && this.index + index < length) {
-            input[(this.index + index).toInt()]
-        } else {
-            null
-        }
+    override fun peekOrNull(index: Int): Char? {
+        if (index < 0) return null
+        val target = this.index + index.toLong()
+        return if (target < length) input[target.toInt()] else null
+    }
 
     override fun peekStatus(index: Int): CursorStatus =
-        if (index >= 0 && this.index + index < length) {
+        if (index >= 0 && this.index + index.toLong() < length) {
             CursorStatus.Available
         } else {
             CursorStatus.EndOfInput
         }
 
     override fun peekN(index: Int, len: Int): String? {
-        val startIndex = this.index + index
-        val endIndex = startIndex + len
+        if (index < 0 || len < 0) return null
+        val startIndex = this.index + index.toLong()
+        val endIndex = startIndex + len.toLong()
         if (endIndex > length) return null
         return input.substring(startIndex.toInt(), endIndex.toInt())
     }
 
-    private class Mark(val markIndex: Long, val markedLine: Long, val markedColumn: Long) :
-        CharInput.Mark {
+    private class Mark(
+        val markIndex: Long,
+        val markedLine: Long,
+        val markedColumn: Long,
+        val lastWasCr: Boolean,
+    ) : CharInput.Mark {
         override val pos: Pos
             get() = Pos(markedLine, markedColumn, markIndex)
 
         override fun toString(): String = "Mark($markIndex, $markedLine, $markedColumn)"
     }
 
-    override fun mark(): CharInput.Mark = Mark(index, line, column)
+    override fun mark(): CharInput.Mark = Mark(index, line, column, lastConsumedWasCr)
 
     override fun reset(mark: CharInput.Mark) {
         mark as Mark
         index = mark.markIndex
         line = mark.markedLine
         column = mark.markedColumn
+        lastConsumedWasCr = mark.lastWasCr
         current = if (index < length) input[index.toInt()] else EOB
     }
 
@@ -122,14 +127,25 @@ class InMemoryCharInput<out Span>(val input: String, private val spanFactory: Sp
             return
         }
         val c = input[index.toInt()]
-        val hasNext = index + 1 < length
-        val next = if (hasNext) input[(index + 1).toInt()] else '\u0000'
         index += 1
-        if (c == '\n' || (c == '\r' && (!hasNext || next != '\n'))) {
-            line += 1
-            column = 1
-        } else {
-            column += 1
+        when {
+            c == '\r' -> {
+                line += 1
+                column = 1
+                lastConsumedWasCr = true
+            }
+            c == '\n' && lastConsumedWasCr -> {
+                lastConsumedWasCr = false
+            }
+            c == '\n' -> {
+                line += 1
+                column = 1
+                lastConsumedWasCr = false
+            }
+            else -> {
+                column += 1
+                lastConsumedWasCr = false
+            }
         }
         current = if (index < length) input[index.toInt()] else EOB
     }

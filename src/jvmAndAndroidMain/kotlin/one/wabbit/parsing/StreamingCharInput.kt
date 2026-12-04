@@ -201,23 +201,24 @@ class StreamingCharInput<out Span>(
 
     override fun peek(index: Int): Char {
         if (index < 0) return EOB
-        ensure(index + 1)
-        val pos = head + index
-        return if (pos < tail) buf[pos] else EOB
+        val requested = minOf(index.toLong() + 1L, capacity.toLong() + 1L).toInt()
+        ensure(requested)
+        return if (index.toLong() < (tail - head).toLong()) buf[head + index] else EOB
     }
 
     override fun peekOrNull(index: Int): Char? {
         if (index < 0) return null
-        ensure(index + 1)
-        val pos = head + index
-        return if (pos < tail) buf[pos] else null
+        val requested = minOf(index.toLong() + 1L, capacity.toLong() + 1L).toInt()
+        ensure(requested)
+        return if (index.toLong() < (tail - head).toLong()) buf[head + index] else null
     }
 
     override fun peekStatus(index: Int): CursorStatus {
         if (index < 0) return CursorStatus.EndOfInput
-        ensure(index + 1)
+        val requested = minOf(index.toLong() + 1L, capacity.toLong() + 1L).toInt()
+        ensure(requested)
         return when {
-            head + index < tail -> CursorStatus.Available
+            index.toLong() < (tail - head).toLong() -> CursorStatus.Available
             pendingDecodeError != null -> pendingDecodeError!!
             eofSeen -> CursorStatus.EndOfInput
             else -> CursorStatus.BufferExhausted(capacity, earliestProtectedAbs(), BufferKind.CharBuffer)
@@ -225,7 +226,10 @@ class StreamingCharInput<out Span>(
     }
 
     override fun peekN(index: Int, len: Int): String? {
-        if (!ensure(index + len)) return null
+        if (index < 0 || len < 0) return null
+        val neededLong = index.toLong() + len.toLong()
+        if (neededLong > capacity.toLong()) return null
+        if (!ensure(neededLong.toInt())) return null
         val start = head + index
         val end = start + len
         if (end > tail) return null

@@ -48,6 +48,7 @@ class SeekableFileCharInput<out Span>(
     private var tail: Int = 0
     private var tailLine: Long = 1L
     private var tailCol: Long = 1L
+    private var tailLastWasCr: Boolean = false
 
     // file position accounting for decoding
     private var fileStartPos: Long = channel.position()
@@ -98,6 +99,7 @@ class SeekableFileCharInput<out Span>(
         val charAbs: Long,
         val line: Long,
         val col: Long,
+        val lastWasCr: Boolean,
     )
 
     private val checkpoints = ArrayList<Checkpoint>()
@@ -115,7 +117,7 @@ class SeekableFileCharInput<out Span>(
         buf = CharArray(charCapacity)
         byteBuf.limit(0) // empty buffer to begin with
         // first checkpoint at current file pos
-        checkpoints.add(Checkpoint(fileStartPos, 0L, line, column))
+        checkpoints.add(Checkpoint(fileStartPos, 0L, line, column, false))
         lastCheckpointCharAbs = 0L
         lastCheckpointBytePos = fileStartPos
         ensure(1)
@@ -240,6 +242,7 @@ class SeekableFileCharInput<out Span>(
                     compact()
                     if (tail >= prevTail) {
                         bufferExhausted = true
+                        exhaustedBufferKind = BufferKind.CharBuffer
                         break
                     }
                     continue
@@ -257,22 +260,25 @@ class SeekableFileCharInput<out Span>(
     }
 
     private fun updateTailLineCol(from: Int, to: Int) {
-        var i = from
-        // NEW: if previous char was CR and the first new char is LF, skip the LF
-        if (i < to && i > 0 && buf[i] == '\n' && buf[i - 1] == '\r') {
-            // We already counted the newline on the CR in the previous chunk.
-            i++
-        }
-        while (i < to) {
-            val c = buf[i]
-            val next = if (i + 1 < to) buf[i + 1] else EOB
-            if (c == '\n' || (c == '\r' && next != '\n')) {
-                tailLine += 1
-                tailCol = 1
-            } else {
-                tailCol += 1
+        for (i in from until to) {
+            when (val c = buf[i]) {
+                '\r' -> {
+                    tailLine += 1
+                    tailCol = 1
+                    tailLastWasCr = true
+                }
+                '\n' -> {
+                    if (!tailLastWasCr) {
+                        tailLine += 1
+                        tailCol = 1
+                    }
+                    tailLastWasCr = false
+                }
+                else -> {
+                    tailCol += 1
+                    tailLastWasCr = false
+                }
             }
-            i++
         }
     }
 
@@ -283,7 +289,7 @@ class SeekableFileCharInput<out Span>(
             charAbsNow - lastCheckpointCharAbs >= checkpointChars ||
                 bytePosNow - lastCheckpointBytePos >= checkpointBytes
         ) {
-            checkpoints.add(Checkpoint(bytePosNow, charAbsNow, tailLine, tailCol))
+            checkpoints.add(Checkpoint(bytePosNow, charAbsNow, tailLine, tailCol, tailLastWasCr))
             lastCheckpointCharAbs = charAbsNow
             lastCheckpointBytePos = bytePosNow
         }
@@ -347,23 +353,24 @@ class SeekableFileCharInput<out Span>(
 
     override fun peek(index: Int): Char {
         if (index < 0) return EOB
-        ensure(index + 1)
-        val pos = head + index
-        return if (pos < tail) buf[pos] else EOB
+        val requested = minOf(index.toLong() + 1L, charCapacity.toLong() + 1L).toInt()
+        ensure(requested)
+        return if (index.toLong() < (tail - head).toLong()) buf[head + index] else EOB
     }
 
     override fun peekOrNull(index: Int): Char? {
         if (index < 0) return null
-        ensure(index + 1)
-        val pos = head + index
-        return if (pos < tail) buf[pos] else null
+        val requested = minOf(index.toLong() + 1L, charCapacity.toLong() + 1L).toInt()
+        ensure(requested)
+        return if (index.toLong() < (tail - head).toLong()) buf[head + index] else null
     }
 
     override fun peekStatus(index: Int): CursorStatus {
         if (index < 0) return CursorStatus.EndOfInput
-        ensure(index + 1)
+        val requested = minOf(index.toLong() + 1L, charCapacity.toLong() + 1L).toInt()
+        ensure(requested)
         return when {
-            head + index < tail -> CursorStatus.Available
+            index.toLong() < (tail - head).toLong() -> CursorStatus.Available
             pendingDecodeError != null -> pendingDecodeError!!
             eofChars -> CursorStatus.EndOfInput
             exhaustedBufferKind == BufferKind.ByteBuffer ->
@@ -373,7 +380,10 @@ class SeekableFileCharInput<out Span>(
     }
 
     override fun peekN(index: Int, len: Int): String? {
-        if (!ensure(index + len)) return null
+        if (index < 0 || len < 0) return null
+        val neededLong = index.toLong() + len.toLong()
+        if (neededLong > charCapacity.toLong()) return null
+        if (!ensure(neededLong.toInt())) return null
         val start = head + index
         val end = start + len
         if (end > tail) return null
@@ -432,7 +442,8 @@ class SeekableFileCharInput<out Span>(
         bufferExhausted = false
         exhaustedBufferKind = BufferKind.CharBuffer
         pendingDecodeError = null
-        lastConsumedWasCr = false
+        lastConsumedWasCr = cp.lastWasCr
+        tailLastWasCr = cp.lastWasCr
 
         // Reset char window and cursor
         baseAbs = cp.charAbs
@@ -449,19 +460,23 @@ class SeekableFileCharInput<out Span>(
         }
         var remain = (mark.abs - baseAbs).toInt()
         while (remain > 0) {
-            val c = buf[head++]
-            val next =
-                if (head < tail) {
-                    buf[head]
-                } else {
-                    ensure(1)
-                    if (head < tail) buf[head] else EOB
+            when (val c = buf[head++]) {
+                '\r' -> {
+                    line += 1
+                    column = 1
+                    lastConsumedWasCr = true
                 }
-            if (c == '\n' || (c == '\r' && next != '\n')) {
-                line += 1
-                column = 1
-            } else {
-                column += 1
+                '\n' -> {
+                    if (!lastConsumedWasCr) {
+                        line += 1
+                        column = 1
+                    }
+                    lastConsumedWasCr = false
+                }
+                else -> {
+                    column += 1
+                    lastConsumedWasCr = false
+                }
             }
             remain--
         }

@@ -216,6 +216,59 @@ class BufferedCharInputStatusTest {
             assertEquals(CursorStatus.EndOfInput, input.status)
         }
     }
+
+    @Test
+    fun seekableResetAfterCompactionPreservesCrlfPositionAndPeekIsOverflowSafe() {
+        val temp = Files.createTempFile("charinput-seekable-crlf-reset", ".txt")
+        try {
+            Files.write(temp, "a\r\nbcdef".toByteArray(StandardCharsets.UTF_8))
+            FileChannel.open(temp, StandardOpenOption.READ).use { ch ->
+                val input =
+                    CharInput.seekable(
+                        channel = ch,
+                        charset = StandardCharsets.UTF_8,
+                        spanFactory = TextAndPosSpan.spanLike,
+                        charCapacity = 4,
+                        byteBufferSize = 16,
+                    )
+                input.advance() // '\r'
+                input.advance() // '\n' at 2:1
+                assertEquals(2L, input.line)
+                assertEquals(1L, input.column)
+                val lfMark = input.mark()
+                input.advance() // 'b' at 2:1
+                input.capture(lfMark) // releases lfMark from activeMarks so compaction can drop it
+                input.releaseUnmarkedPrefix()
+                input.advance() // 'c' forces compaction past lfMark
+                input.advance() // 'd'
+                input.advance() // 'e'
+
+                input.reset(lfMark)
+                assertEquals(2L, input.line)
+                assertEquals(1L, input.column)
+                assertEquals('\n', input.current)
+                input.advance()
+                assertEquals(2L, input.line)
+                assertEquals(1L, input.column)
+                assertEquals('b', input.current)
+            }
+        } finally {
+            Files.deleteIfExists(temp)
+        }
+
+        // Overflow safety for peekStatus / peek / peekOrNull with Int.MAX_VALUE
+        for (cursor in listOf(
+            CharInput.ring(StringReader("ab"), TextAndPosSpan.spanLike, capacity = 4),
+            CharInput.streaming(StringReader("ab"), TextAndPosSpan.spanLike, capacity = 4),
+        )) {
+            cursor.use {
+                it.advance()
+                assertEquals(CursorStatus.EndOfInput, it.peekStatus(Int.MAX_VALUE))
+                assertEquals(null, it.peekOrNull(Int.MAX_VALUE))
+                assertEquals(CharInput.EOB, it.peek(Int.MAX_VALUE))
+            }
+        }
+    }
 }
 
 private inline fun <T : CharInput<*>, R> T.use(block: (T) -> R): R =

@@ -50,4 +50,27 @@ class InMemoryCharInputStatusTest {
         val span = input.capture(mark)
         assertEquals("a", span.raw)
     }
+
+    @Test
+    fun crlfLineTrackingMatchesBufferedCursorsAndPeekHandlesIntMaxValue() {
+        val input = CharInput.withTextAndPosSpans("a\r\nb")
+        input.advance() // at '\r' (1:2)
+        assertEquals(1L, input.line)
+        assertEquals(2L, input.column)
+        input.advance() // at '\n' (2:1)
+        assertEquals(2L, input.line)
+        assertEquals(1L, input.column)
+        val lfMark = input.mark()
+        input.advance() // at 'b' (2:1)
+        assertEquals(2L, input.line)
+        assertEquals(1L, input.column)
+        input.reset(lfMark)
+        input.advance()
+        assertEquals(2L, input.line)
+        assertEquals(1L, input.column)
+
+        assertEquals(CursorStatus.EndOfInput, input.peekStatus(Int.MAX_VALUE))
+        assertNull(input.peekOrNull(Int.MAX_VALUE))
+        assertEquals(CharInput.EOB, input.peek(Int.MAX_VALUE))
+    }
 }
