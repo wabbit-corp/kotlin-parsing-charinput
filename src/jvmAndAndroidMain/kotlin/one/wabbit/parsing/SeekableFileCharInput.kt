@@ -405,9 +405,12 @@ class SeekableFileCharInput<out Span>(
 
     override fun reset(mark: CharInput.Mark) {
         mark as Mark
-        val rel = (mark.abs - baseAbs).toInt()
-        if (rel in 0..tail) {
-            head = rel
+        val relLong = mark.abs - baseAbs
+        val needsCaptureData = spanFactory.hasRawText || spanFactory.hasTextMetrics
+        val captureSpanFits = mark.abs - mark.capAbs < charCapacity.toLong()
+        val captureInBuffer = !needsCaptureData || !captureSpanFits || mark.capAbs >= baseAbs
+        if (relLong in 0L..tail.toLong() && captureInBuffer) {
+            head = relLong.toInt()
             line = mark.line
             column = mark.col
             lastCapAbs = mark.capAbs
@@ -424,10 +427,12 @@ class SeekableFileCharInput<out Span>(
                 }
             return
         }
-        // Outside current window: rebuild from nearest checkpoint ≤ mark.abs
+        // Outside current window (or capture boundary evicted even though [capAbs..abs] fits):
+        // rebuild from nearest checkpoint <= minOf(mark.abs, mark.capAbs) when captureSpanFits.
+        val checkpointTargetAbs = if (needsCaptureData && captureSpanFits) minOf(mark.abs, mark.capAbs) else mark.abs
         val idx =
             checkpoints
-                .binarySearchBy(mark.abs) { it.charAbs }
+                .binarySearchBy(checkpointTargetAbs) { it.charAbs }
                 .let { if (it >= 0) it else (-it - 2).coerceAtLeast(0) }
         val cp = checkpoints[idx]
         // Reset decoder and byte buffer

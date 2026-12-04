@@ -308,6 +308,43 @@ class BufferedCharInputStatusTest {
                 assertEquals('f', input.current)
                 assertEquals("cde", input.capture().raw)
             }
+
+            // Same case with checkpointChars = 4 (checkpoint at 4 > capAbs=2) AND in-buffer reset with evicted capAbs
+            FileChannel.open(tempLong, StandardOpenOption.READ).use { ch ->
+                val input =
+                    CharInput.seekable(
+                        channel = ch,
+                        charset = StandardCharsets.UTF_8,
+                        spanFactory = TextAndPosSpan.spanLike,
+                        charCapacity = 4,
+                        byteBufferSize = 16,
+                        checkpointChars = 4L,
+                    )
+                repeat(2) { input.advance() }
+                input.releaseUnmarkedPrefix() // capAbs = 2
+                repeat(3) { input.advance() } // index = 5 ('f')
+                val markAt5 = input.mark()
+                input.releaseMark(markAt5)
+                // Case A: markAt5 still in buffer after compacting to 5, but capAbs=2 was evicted
+                input.releaseUnmarkedPrefix()
+                input.advance() // index = 6
+                input.reset(markAt5)
+                assertEquals(5L, input.index)
+                assertEquals('f', input.current)
+                assertEquals("cde", input.capture().raw)
+
+                // Case B: advance past markAt5 (past checkpoint 4) so replay must pick checkpoint 0, not 4
+                val markAt5Again = input.mark()
+                input.releaseMark(markAt5Again)
+                repeat(4) {
+                    input.advance()
+                    input.releaseUnmarkedPrefix()
+                }
+                input.reset(markAt5)
+                assertEquals(5L, input.index)
+                assertEquals('f', input.current)
+                assertEquals("cde", input.capture().raw)
+            }
         } finally {
             Files.deleteIfExists(tempLong)
         }
