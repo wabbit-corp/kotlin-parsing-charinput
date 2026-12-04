@@ -381,6 +381,12 @@ enum class DecodeErrorKind {
     UnmappableCharacter,
 }
 
+/** Identifies which internal buffer was exhausted in [CursorStatus.BufferExhausted]. */
+enum class BufferKind {
+    CharBuffer,
+    ByteBuffer,
+}
+
 /**
  * Typed cursor availability status that distinguishes real characters (including `U+FFFF`),
  * physical end of input, bounded buffer exhaustion, and byte-to-char decoding errors without
@@ -394,10 +400,15 @@ sealed interface CursorStatus {
     data object EndOfInput : CursorStatus
 
     /**
-     * The bounded backing buffer is full (pinned by active marks or the unmarked capture boundary)
-     * and cannot refill additional characters; physical EOF has NOT been reached.
+     * A bounded backing buffer is full (pinned by active marks/unmarked capture boundary or too
+     * small to decode a single multi-byte character) and cannot make progress; physical EOF has
+     * NOT been reached.
      */
-    data class BufferExhausted(val capacity: Int, val protectedOffset: Long) : CursorStatus
+    data class BufferExhausted(
+        val capacity: Int,
+        val protectedOffset: Long,
+        val bufferKind: BufferKind = BufferKind.CharBuffer,
+    ) : CursorStatus
 
     /**
      * The underlying byte-to-char decoder encountered malformed or unmappable bytes.
@@ -457,6 +468,13 @@ abstract class CharInput<out Span> {
      * `U+FFFF` characters from unavailable positions.
      */
     abstract fun peekOrNull(index: Int): Char?
+
+    /**
+     * Return the [CursorStatus] at [index] positions ahead of [current] (attempting to refill up
+     * to `index + 1` characters), allowing callers to distinguish physical [CursorStatus.EndOfInput]
+     * from [CursorStatus.BufferExhausted] or [CursorStatus.DecodeError] on lookahead.
+     */
+    abstract fun peekStatus(index: Int): CursorStatus
 
     /**
      * Advance the unmarked capture boundary (`capture()`) to the current cursor position so

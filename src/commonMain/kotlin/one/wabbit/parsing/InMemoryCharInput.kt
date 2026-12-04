@@ -52,6 +52,13 @@ class InMemoryCharInput<out Span>(val input: String, private val spanFactory: Sp
             null
         }
 
+    override fun peekStatus(index: Int): CursorStatus =
+        if (index >= 0 && this.index + index < length) {
+            CursorStatus.Available
+        } else {
+            CursorStatus.EndOfInput
+        }
+
     override fun peekN(index: Int, len: Int): String? {
         val startIndex = this.index + index
         val endIndex = startIndex + len

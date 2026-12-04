@@ -55,7 +55,9 @@ class SeekableFileCharInput<out Span>(
     private var eofBytes: Boolean = false
     private var eofChars: Boolean = false
     private var bufferExhausted: Boolean = false
+    private var exhaustedBufferKind: BufferKind = BufferKind.CharBuffer
     private var pendingDecodeError: CursorStatus.DecodeError? = null
+    private var lastConsumedWasCr: Boolean = false
 
     override var line: Long = 1L
     override var column: Long = 1L
@@ -70,7 +72,9 @@ class SeekableFileCharInput<out Span>(
                 head < tail -> CursorStatus.Available
                 pendingDecodeError != null -> pendingDecodeError!!
                 eofChars -> CursorStatus.EndOfInput
-                else -> CursorStatus.BufferExhausted(charCapacity, earliestProtectedAbs())
+                exhaustedBufferKind == BufferKind.ByteBuffer ->
+                    CursorStatus.BufferExhausted(byteBufferSize, consumedBytePos(), BufferKind.ByteBuffer)
+                else -> CursorStatus.BufferExhausted(charCapacity, earliestProtectedAbs(), BufferKind.CharBuffer)
             }
 
     private class Mark(
@@ -80,6 +84,7 @@ class SeekableFileCharInput<out Span>(
         val capAbs: Long,
         val capLine: Long,
         val capCol: Long,
+        val lastWasCr: Boolean,
     ) : CharInput.Mark {
         override val pos: Pos
             get() = Pos(line, col, abs)
@@ -141,6 +146,7 @@ class SeekableFileCharInput<out Span>(
             val spaceBefore = charCapacity - tail
             if (spaceBefore <= 0) {
                 bufferExhausted = true
+                exhaustedBufferKind = BufferKind.CharBuffer
                 break
             }
 
@@ -183,6 +189,7 @@ class SeekableFileCharInput<out Span>(
                     compact()
                     if (tail >= prevTail) {
                         bufferExhausted = true
+                        exhaustedBufferKind = BufferKind.CharBuffer
                         break
                     }
                 }
@@ -196,6 +203,7 @@ class SeekableFileCharInput<out Span>(
                     // Byte buffer is completely full yet decoder still needs more bytes for a single character!
                     byteBuf.flip()
                     bufferExhausted = true
+                    exhaustedBufferKind = BufferKind.ByteBuffer
                     break
                 }
                 val read = channel.read(byteBuf)
@@ -308,20 +316,24 @@ class SeekableFileCharInput<out Span>(
             return
         }
         val c = buf[head++]
-        // PEEK next char without consuming more:
-        val next =
-            if (head < tail) {
-                buf[head]
-            } else {
-                ensure(1)
-                if (head < tail) buf[head] else EOB
+        when {
+            c == '\r' -> {
+                line += 1
+                column = 1
+                lastConsumedWasCr = true
             }
-
-        if (c == '\n' || (c == '\r' && next != '\n')) {
-            line += 1
-            column = 1
-        } else {
-            column += 1
+            c == '\n' && lastConsumedWasCr -> {
+                lastConsumedWasCr = false
+            }
+            c == '\n' -> {
+                line += 1
+                column = 1
+                lastConsumedWasCr = false
+            }
+            else -> {
+                column += 1
+                lastConsumedWasCr = false
+            }
         }
         current =
             if (head < tail) {
@@ -347,6 +359,19 @@ class SeekableFileCharInput<out Span>(
         return if (pos < tail) buf[pos] else null
     }
 
+    override fun peekStatus(index: Int): CursorStatus {
+        if (index < 0) return CursorStatus.EndOfInput
+        ensure(index + 1)
+        return when {
+            head + index < tail -> CursorStatus.Available
+            pendingDecodeError != null -> pendingDecodeError!!
+            eofChars -> CursorStatus.EndOfInput
+            exhaustedBufferKind == BufferKind.ByteBuffer ->
+                CursorStatus.BufferExhausted(byteBufferSize, consumedBytePos(), BufferKind.ByteBuffer)
+            else -> CursorStatus.BufferExhausted(charCapacity, earliestProtectedAbs(), BufferKind.CharBuffer)
+        }
+    }
+
     override fun peekN(index: Int, len: Int): String? {
         if (!ensure(index + len)) return null
         val start = head + index
@@ -357,8 +382,8 @@ class SeekableFileCharInput<out Span>(
     }
 
     override fun mark(): CharInput.Mark {
-        val m = Mark(this.index, line, column, lastCapAbs, lastCapLine, lastCapCol)
-        activeMarks[m] = m.abs
+        val m = Mark(this.index, line, column, lastCapAbs, lastCapLine, lastCapCol, lastConsumedWasCr)
+        activeMarks[m] = minOf(m.abs, m.capAbs)
         return m
     }
 
@@ -378,6 +403,7 @@ class SeekableFileCharInput<out Span>(
             lastCapAbs = mark.capAbs
             lastCapLine = mark.capLine
             lastCapCol = mark.capCol
+            lastConsumedWasCr = mark.lastWasCr
             current =
                 if (head < tail) {
                     buf[head]
@@ -404,7 +430,9 @@ class SeekableFileCharInput<out Span>(
         eofBytes = false
         eofChars = false
         bufferExhausted = false
+        exhaustedBufferKind = BufferKind.CharBuffer
         pendingDecodeError = null
+        lastConsumedWasCr = false
 
         // Reset char window and cursor
         baseAbs = cp.charAbs
@@ -449,6 +477,7 @@ class SeekableFileCharInput<out Span>(
         lastCapAbs = mark.capAbs
         lastCapLine = mark.capLine
         lastCapCol = mark.capCol
+        lastConsumedWasCr = mark.lastWasCr
     }
 
     private fun buildString(startAbs: Long, endAbs: Long): String {

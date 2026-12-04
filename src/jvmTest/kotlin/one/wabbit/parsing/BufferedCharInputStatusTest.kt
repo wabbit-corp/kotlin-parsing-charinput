@@ -184,7 +184,9 @@ class BufferedCharInputStatusTest {
                 assertEquals(CursorStatus.Available, input.status)
                 assertEquals('a', input.current)
                 input.advance()
-                assertIs<CursorStatus.BufferExhausted>(input.status)
+                val exhausted = assertIs<CursorStatus.BufferExhausted>(input.status)
+                assertEquals(BufferKind.ByteBuffer, exhausted.bufferKind)
+                assertEquals(2, exhausted.capacity)
             }
         } finally {
             Files.deleteIfExists(temp)
