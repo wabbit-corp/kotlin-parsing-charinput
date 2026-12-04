@@ -30,16 +30,26 @@ class InMemoryCharInput<out Span>(val input: String, private val spanFactory: Sp
             EOB
         }
 
+    override val status: CursorStatus
+        get() = if (index < length) CursorStatus.Available else CursorStatus.EndOfInput
+
     override fun ensure(n: Int): Boolean {
         if (n <= 0) return true
         return (index + n - 1) < length
     }
 
     override fun peek(index: Int): Char =
-        if (this.index + index < length) {
+        if (index >= 0 && this.index + index < length) {
             input[(this.index + index).toInt()]
         } else {
             EOB
+        }
+
+    override fun peekOrNull(index: Int): Char? =
+        if (index >= 0 && this.index + index < length) {
+            input[(this.index + index).toInt()]
+        } else {
+            null
         }
 
     override fun peekN(index: Int, len: Int): String? {
@@ -100,10 +110,15 @@ class InMemoryCharInput<out Span>(val input: String, private val spanFactory: Sp
     private var markedColumn: Long = 1
 
     override fun advance() {
-        val c = current
-        val next = if (index + 1 < length) input[(index + 1).toInt()] else EOB
+        if (index >= length) {
+            current = EOB
+            return
+        }
+        val c = input[index.toInt()]
+        val hasNext = index + 1 < length
+        val next = if (hasNext) input[(index + 1).toInt()] else '\u0000'
         index += 1
-        if (c == '\n' || (c == '\r' && next != '\n')) {
+        if (c == '\n' || (c == '\r' && (!hasNext || next != '\n'))) {
             line += 1
             column = 1
         } else {

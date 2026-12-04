@@ -375,6 +375,40 @@ data class TextAndPosSpan(
 //    suspend fun fetch(): Chunk<A>?
 // }
 
+/** Classification of charset decoding errors surfaced by byte-backed [CharInput] cursors. */
+enum class DecodeErrorKind {
+    MalformedInput,
+    UnmappableCharacter,
+}
+
+/**
+ * Typed cursor availability status that distinguishes real characters (including `U+FFFF`),
+ * physical end of input, bounded buffer exhaustion, and byte-to-char decoding errors without
+ * relying on [CharInput.EOB] sentinel collisions.
+ */
+sealed interface CursorStatus {
+    /** A real UTF-16 code unit is available at the cursor (even if that code unit is `U+FFFF`). */
+    data object Available : CursorStatus
+
+    /** Physical end of input has been reached. */
+    data object EndOfInput : CursorStatus
+
+    /**
+     * The bounded backing buffer is full (pinned by active marks or the unmarked capture boundary)
+     * and cannot refill additional characters; physical EOF has NOT been reached.
+     */
+    data class BufferExhausted(val capacity: Int, val protectedOffset: Long) : CursorStatus
+
+    /**
+     * The underlying byte-to-char decoder encountered malformed or unmappable bytes.
+     */
+    data class DecodeError(
+        val kind: DecodeErrorKind,
+        val byteOffset: Long?,
+        val malformedLength: Int?,
+    ) : CursorStatus
+}
+
 /**
  * Mutable character input cursor with lookahead, marks, resets, and span capture.
  *
@@ -396,6 +430,12 @@ abstract class CharInput<out Span> {
     /** Character under the cursor, or [EOB] at end of buffer/input. */
     abstract val current: Char
 
+    /** Typed cursor availability status (does not collide with `U+FFFF` in input text). */
+    abstract val status: CursorStatus
+
+    /** Current character when [status] is [CursorStatus.Available], or `null` otherwise. */
+    open fun currentOrNull(): Char? = if (status == CursorStatus.Available) current else null
+
     /** Advance the cursor by one character when possible. */
     abstract fun advance(): Unit
 
@@ -410,6 +450,20 @@ abstract class CharInput<out Span> {
      * Return the character [index] positions ahead of [current], or [EOB] beyond available input.
      */
     abstract fun peek(index: Int): Char
+
+    /**
+     * Return the character [index] positions ahead of [current], or `null` if unavailable (EOF,
+     * buffer exhaustion, decode error, or negative offset). Unlike [peek], distinguishes real
+     * `U+FFFF` characters from unavailable positions.
+     */
+    abstract fun peekOrNull(index: Int): Char?
+
+    /**
+     * Advance the unmarked capture boundary (`capture()`) to the current cursor position so
+     * bounded streaming/ring/seekable buffers can reclaim previously consumed characters when
+     * no older explicit [mark]s remain active. No-op for in-memory inputs.
+     */
+    open fun releaseUnmarkedPrefix(): Unit = Unit
 
     /** Return [len] characters starting [index] positions ahead, or `null` if unavailable. */
     abstract fun peekN(index: Int, len: Int): String?

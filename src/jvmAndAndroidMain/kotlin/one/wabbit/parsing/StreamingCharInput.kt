@@ -3,6 +3,9 @@
 package one.wabbit.parsing
 
 import java.io.Reader
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.MalformedInputException
+import java.nio.charset.UnmappableCharacterException
 import java.util.WeakHashMap
 
 /**
@@ -21,11 +24,13 @@ class StreamingCharInput<out Span>(
     private val spanFactory: SpanFactory<Span>,
     private val capacity: Int = 64 * 1024,
 ) : CharInput<Span>(), AutoCloseable {
-    private val buf = CharArray(capacity)
+    private val buf: CharArray
     private var baseAbs: Long = 0L
     private var head: Int = 0
     private var tail: Int = 0
     private var eofSeen = false
+    private var bufferExhausted = false
+    private var pendingDecodeError: CursorStatus.DecodeError? = null
 
     override var line: Long = 1L
     override var column: Long = 1L
@@ -33,6 +38,15 @@ class StreamingCharInput<out Span>(
         get() = baseAbs + head
 
     override var current: Char = EOB
+
+    override val status: CursorStatus
+        get() =
+            when {
+                head < tail -> CursorStatus.Available
+                pendingDecodeError != null -> pendingDecodeError!!
+                eofSeen -> CursorStatus.EndOfInput
+                else -> CursorStatus.BufferExhausted(capacity, earliestProtectedAbs())
+            }
 
     private data class Mark(
         val abs: Long,
@@ -54,6 +68,8 @@ class StreamingCharInput<out Span>(
     private var lastCapCol: Long = 1L
 
     init {
+        require(capacity > 0) { "capacity must be positive: $capacity" }
+        buf = CharArray(capacity)
         ensure(1)
         current = if (head < tail) buf[head] else EOB
     }
@@ -62,21 +78,67 @@ class StreamingCharInput<out Span>(
         reader.close()
     }
 
+    override fun releaseUnmarkedPrefix() {
+        lastCapAbs = index
+        lastCapLine = line
+        lastCapCol = column
+        if (bufferExhausted) {
+            compact()
+            if (tail < capacity) {
+                bufferExhausted = false
+                ensure(1)
+            }
+        }
+    }
+
     override fun ensure(n: Int): Boolean {
-        while ((tail - head) < n && !eofSeen) {
+        if (n <= 0) return true
+        while ((tail - head) < n && !eofSeen && pendingDecodeError == null) {
             if (tail >= capacity) compact()
             val space = capacity - tail
-            if (space == 0) break
-            val read = reader.read(buf, tail, space)
+            if (space <= 0) {
+                bufferExhausted = true
+                break
+            }
+            val read =
+                try {
+                    reader.read(buf, tail, space)
+                } catch (e: MalformedInputException) {
+                    pendingDecodeError =
+                        CursorStatus.DecodeError(
+                            kind = DecodeErrorKind.MalformedInput,
+                            byteOffset = null,
+                            malformedLength = e.inputLength,
+                        )
+                    break
+                } catch (e: UnmappableCharacterException) {
+                    pendingDecodeError =
+                        CursorStatus.DecodeError(
+                            kind = DecodeErrorKind.UnmappableCharacter,
+                            byteOffset = null,
+                            malformedLength = e.inputLength,
+                        )
+                    break
+                } catch (_: CharacterCodingException) {
+                    pendingDecodeError =
+                        CursorStatus.DecodeError(
+                            kind = DecodeErrorKind.MalformedInput,
+                            byteOffset = null,
+                            malformedLength = null,
+                        )
+                    break
+                }
             if (read < 0) {
                 eofSeen = true
+                bufferExhausted = false
                 break
             }
             if (read == 0) break
+            bufferExhausted = false
             tail += read
         }
         current = if (head < tail) buf[head] else EOB
-        return (tail - head) >= n || eofSeen
+        return (tail - head) >= n
     }
 
     private fun earliestProtectedAbs(): Long {
@@ -132,9 +194,17 @@ class StreamingCharInput<out Span>(
     }
 
     override fun peek(index: Int): Char {
+        if (index < 0) return EOB
         ensure(index + 1)
         val pos = head + index
         return if (pos < tail) buf[pos] else EOB
+    }
+
+    override fun peekOrNull(index: Int): Char? {
+        if (index < 0) return null
+        ensure(index + 1)
+        val pos = head + index
+        return if (pos < tail) buf[pos] else null
     }
 
     override fun peekN(index: Int, len: Int): String? {

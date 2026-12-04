@@ -39,8 +39,8 @@ class SeekableFileCharInput<out Span>(
             .newDecoder()
             .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
             .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
-    private val byteBuf: ByteBuffer = ByteBuffer.allocate(byteBufferSize)
-    private val buf: CharArray = CharArray(charCapacity)
+    private val byteBuf: ByteBuffer
+    private val buf: CharArray
 
     // absolute char window
     private var baseAbs: Long = 0L
@@ -54,6 +54,8 @@ class SeekableFileCharInput<out Span>(
     private var bytesReadTotal: Long = 0
     private var eofBytes: Boolean = false
     private var eofChars: Boolean = false
+    private var bufferExhausted: Boolean = false
+    private var pendingDecodeError: CursorStatus.DecodeError? = null
 
     override var line: Long = 1L
     override var column: Long = 1L
@@ -61,6 +63,15 @@ class SeekableFileCharInput<out Span>(
         get() = baseAbs + head
 
     override var current: Char = EOB
+
+    override val status: CursorStatus
+        get() =
+            when {
+                head < tail -> CursorStatus.Available
+                pendingDecodeError != null -> pendingDecodeError!!
+                eofChars -> CursorStatus.EndOfInput
+                else -> CursorStatus.BufferExhausted(charCapacity, earliestProtectedAbs())
+            }
 
     private data class Mark(
         val abs: Long,
@@ -93,6 +104,10 @@ class SeekableFileCharInput<out Span>(
     private var lastCapCol: Long = 1L
 
     init {
+        require(charCapacity > 0) { "charCapacity must be positive: $charCapacity" }
+        require(byteBufferSize > 0) { "byteBufferSize must be positive: $byteBufferSize" }
+        byteBuf = ByteBuffer.allocate(byteBufferSize)
+        buf = CharArray(charCapacity)
         byteBuf.limit(0) // empty buffer to begin with
         // first checkpoint at current file pos
         checkpoints.add(Checkpoint(fileStartPos, 0L, line, column))
@@ -106,9 +121,28 @@ class SeekableFileCharInput<out Span>(
         channel.close()
     }
 
+    override fun releaseUnmarkedPrefix() {
+        lastCapAbs = index
+        lastCapLine = line
+        lastCapCol = column
+        if (bufferExhausted) {
+            compact()
+            if (tail < charCapacity) {
+                bufferExhausted = false
+                ensure(1)
+            }
+        }
+    }
+
     override fun ensure(n: Int): Boolean {
-        while ((tail - head) < n && !eofChars) {
+        if (n <= 0) return true
+        while ((tail - head) < n && !eofChars && pendingDecodeError == null) {
             if (tail >= charCapacity) compact()
+            val spaceBefore = charCapacity - tail
+            if (spaceBefore <= 0) {
+                bufferExhausted = true
+                break
+            }
 
             // Refill if the decoder needs more bytes to complete a char
             if (!byteBuf.hasRemaining() && !eofBytes) {
@@ -121,8 +155,39 @@ class SeekableFileCharInput<out Span>(
             val out = CharBuffer.wrap(buf, tail, charCapacity - tail)
             val outStart = out.position()
             val res = decoder.decode(byteBuf, out, eofBytes)
-            if (res.isError) res.throwException()
             val produced = out.position() - outStart
+
+            if (produced > 0) {
+                bufferExhausted = false
+                updateTailLineCol(tail, tail + produced)
+                tail += produced
+                maybeCheckpoint()
+            }
+
+            if (res.isError) {
+                val kind =
+                    if (res.isUnmappable) DecodeErrorKind.UnmappableCharacter
+                    else DecodeErrorKind.MalformedInput
+                pendingDecodeError =
+                    CursorStatus.DecodeError(
+                        kind = kind,
+                        byteOffset = consumedBytePos(),
+                        malformedLength = res.length(),
+                    )
+                break
+            }
+
+            if (res.isOverflow) {
+                if (produced == 0) {
+                    val prevTail = tail
+                    compact()
+                    if (tail >= prevTail) {
+                        bufferExhausted = true
+                        break
+                    }
+                }
+                continue
+            }
 
             if (produced == 0 && res.isUnderflow && !eofBytes) {
                 // Not enough bytes to produce a char; read more
@@ -133,27 +198,43 @@ class SeekableFileCharInput<out Span>(
                 continue
             }
 
-            if (produced > 0) {
-                // see patch #3 below: update tail line/col before checkpointing
-                updateTailLineCol(tail, tail + produced)
-                tail += produced
-                maybeCheckpoint()
-            }
-
             if (eofBytes && !byteBuf.hasRemaining()) {
                 val out2 = CharBuffer.wrap(buf, tail, charCapacity - tail)
                 val start2 = out2.position()
-                decoder.flush(out2)
-                tail += (out2.position() - start2)
-                eofChars = true
-            }
-
-            if (produced == 0 && eofBytes && !byteBuf.hasRemaining()) {
+                val flushRes = decoder.flush(out2)
+                val flushed = out2.position() - start2
+                if (flushed > 0) {
+                    bufferExhausted = false
+                    updateTailLineCol(tail, tail + flushed)
+                    tail += flushed
+                    maybeCheckpoint()
+                }
+                if (flushRes.isError) {
+                    val kind =
+                        if (flushRes.isUnmappable) DecodeErrorKind.UnmappableCharacter
+                        else DecodeErrorKind.MalformedInput
+                    pendingDecodeError =
+                        CursorStatus.DecodeError(
+                            kind = kind,
+                            byteOffset = consumedBytePos(),
+                            malformedLength = flushRes.length(),
+                        )
+                    break
+                }
+                if (flushRes.isOverflow) {
+                    val prevTail = tail
+                    compact()
+                    if (tail >= prevTail) {
+                        bufferExhausted = true
+                        break
+                    }
+                    continue
+                }
                 eofChars = true
             }
         }
         current = if (head < tail) buf[head] else EOB
-        return (tail - head) >= n || eofChars
+        return (tail - head) >= n
     }
 
     private fun consumedBytePos(): Long {
@@ -247,9 +328,17 @@ class SeekableFileCharInput<out Span>(
     }
 
     override fun peek(index: Int): Char {
+        if (index < 0) return EOB
         ensure(index + 1)
         val pos = head + index
         return if (pos < tail) buf[pos] else EOB
+    }
+
+    override fun peekOrNull(index: Int): Char? {
+        if (index < 0) return null
+        ensure(index + 1)
+        val pos = head + index
+        return if (pos < tail) buf[pos] else null
     }
 
     override fun peekN(index: Int, len: Int): String? {
@@ -302,6 +391,8 @@ class SeekableFileCharInput<out Span>(
         bytesReadTotal = 0
         eofBytes = false
         eofChars = false
+        bufferExhausted = false
+        pendingDecodeError = null
 
         // Reset char window and cursor
         baseAbs = cp.charAbs

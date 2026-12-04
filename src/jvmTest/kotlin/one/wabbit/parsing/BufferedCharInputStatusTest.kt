@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package one.wabbit.parsing
+
+import java.io.ByteArrayInputStream
+import java.io.InputStreamReader
+import java.io.StringReader
+import java.nio.channels.FileChannel
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class BufferedCharInputStatusTest {
+    @Test
+    fun ringAndStreamingReportBufferExhaustedInsteadOfSilentEof() {
+        for (factory in listOf<(String, Int) -> CharInput<TextAndPosSpan>>(
+            { s, cap -> CharInput.ring(StringReader(s), TextAndPosSpan.spanLike, capacity = cap) },
+            { s, cap -> CharInput.streaming(StringReader(s), TextAndPosSpan.spanLike, capacity = cap) },
+        )) {
+            val input = factory("abcde", 4)
+            input.use {
+                val read = StringBuilder()
+                while (input.status == CursorStatus.Available) {
+                    read.append(input.current)
+                    input.advance()
+                }
+                assertEquals("abcd", read.toString())
+                val exhausted = assertIs<CursorStatus.BufferExhausted>(input.status)
+                assertEquals(4, exhausted.capacity)
+                assertEquals(0L, exhausted.protectedOffset)
+
+                // Releasing unmarked prefix allows compaction to read the remaining character!
+                input.releaseUnmarkedPrefix()
+                assertEquals(CursorStatus.Available, input.status)
+                assertEquals('e', input.current)
+                input.advance()
+                assertEquals(CursorStatus.EndOfInput, input.status)
+            }
+        }
+    }
+
+    @Test
+    fun ringInputSurfacesReaderCharsetDecodeErrorWithoutThrowing() {
+        val badBytes = byteArrayOf(0x61, 0x62, 0xFF.toByte())
+        val decoder =
+            StandardCharsets.UTF_8
+                .newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+        val reader = InputStreamReader(ByteArrayInputStream(badBytes), decoder)
+        val input = CharInput.ring(reader, TextAndPosSpan.spanLike, capacity = 2)
+        input.use {
+            while (input.status == CursorStatus.Available) {
+                input.advance()
+                input.releaseUnmarkedPrefix()
+            }
+            val err = assertIs<CursorStatus.DecodeError>(input.status)
+            assertEquals(DecodeErrorKind.MalformedInput, err.kind)
+        }
+    }
+
+    @Test
+    fun seekableTerminatesWithBufferExhaustedInsteadOfHangingWhenFull() {
+        val temp = Files.createTempFile("charinput-seekable-full", ".txt")
+        try {
+            Files.write(temp, "abcde".toByteArray(StandardCharsets.UTF_8))
+            FileChannel.open(temp, StandardOpenOption.READ).use { ch ->
+                val input =
+                    CharInput.seekable(
+                        channel = ch,
+                        charset = StandardCharsets.UTF_8,
+                        spanFactory = TextAndPosSpan.spanLike,
+                        charCapacity = 4,
+                        byteBufferSize = 4,
+                    )
+                val read = StringBuilder()
+                while (input.status == CursorStatus.Available) {
+                    read.append(input.current)
+                    input.advance()
+                }
+                assertEquals("abcd", read.toString())
+                val exhausted = assertIs<CursorStatus.BufferExhausted>(input.status)
+                assertEquals(4, exhausted.capacity)
+                assertNull(input.currentOrNull())
+
+                input.releaseUnmarkedPrefix()
+                assertEquals(CursorStatus.Available, input.status)
+                assertEquals('e', input.current)
+                input.advance()
+                assertEquals(CursorStatus.EndOfInput, input.status)
+            }
+        } finally {
+            Files.deleteIfExists(temp)
+        }
+    }
+
+    @Test
+    fun seekableSurfacesMalformedUtf8AsTypedDecodeError() {
+        val temp = Files.createTempFile("charinput-seekable-badutf8", ".bin")
+        try {
+            Files.write(temp, byteArrayOf(0x61, 0x62, 0xFF.toByte()))
+            FileChannel.open(temp, StandardOpenOption.READ).use { ch ->
+                val input =
+                    CharInput.seekable(
+                        channel = ch,
+                        charset = StandardCharsets.UTF_8,
+                        spanFactory = TextAndPosSpan.spanLike,
+                        charCapacity = 16,
+                        byteBufferSize = 2,
+                    )
+                assertEquals(CursorStatus.Available, input.status)
+                assertEquals('a', input.current)
+                input.advance()
+                assertEquals(CursorStatus.Available, input.status)
+                assertEquals('b', input.current)
+                input.advance()
+                val err = assertIs<CursorStatus.DecodeError>(input.status)
+                assertEquals(DecodeErrorKind.MalformedInput, err.kind)
+                assertEquals(2L, err.byteOffset)
+                assertEquals(1, err.malformedLength)
+            }
+        } finally {
+            Files.deleteIfExists(temp)
+        }
+    }
+
+    @Test
+    fun seekableHandlesSurrogatePairAtBufferCapacityBoundaryWithoutHanging() {
+        val temp = Files.createTempFile("charinput-seekable-surrogate", ".txt")
+        try {
+            // "abc" (3 chars) + "😀" (2 UTF-16 chars) with charCapacity = 4 -> 1 slot left when decoding 😀
+            Files.write(temp, "abc\uD83D\uDE00".toByteArray(StandardCharsets.UTF_8))
+            FileChannel.open(temp, StandardOpenOption.READ).use { ch ->
+                val input =
+                    CharInput.seekable(
+                        channel = ch,
+                        charset = StandardCharsets.UTF_8,
+                        spanFactory = TextAndPosSpan.spanLike,
+                        charCapacity = 4,
+                        byteBufferSize = 16,
+                    )
+                val out = StringBuilder()
+                while (input.status == CursorStatus.Available) {
+                    out.append(input.current)
+                    input.advance()
+                }
+                assertEquals("abc", out.toString())
+                assertIs<CursorStatus.BufferExhausted>(input.status)
+
+                input.releaseUnmarkedPrefix()
+                while (input.status == CursorStatus.Available) {
+                    out.append(input.current)
+                    input.advance()
+                }
+                assertEquals(CursorStatus.EndOfInput, input.status)
+                assertTrue(out.toString() == "abc\uD83D\uDE00")
+            }
+        } finally {
+            Files.deleteIfExists(temp)
+        }
+    }
+}
+
+private inline fun <T : CharInput<*>, R> T.use(block: (T) -> R): R =
+    try {
+        block(this)
+    } finally {
+        close()
+    }
