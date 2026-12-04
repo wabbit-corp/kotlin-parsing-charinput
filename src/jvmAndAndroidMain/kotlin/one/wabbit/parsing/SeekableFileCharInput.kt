@@ -34,11 +34,10 @@ class SeekableFileCharInput<out Span>(
     private val checkpointChars: Long = 1_000_000L,
     private val checkpointBytes: Long = 1_000_000L,
 ) : CharInput<Span>(), AutoCloseable {
-    private val decoder: CharsetDecoder =
-        charset
-            .newDecoder()
-            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
-            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+    private val initialCharset: Charset = charset
+    private val initialFileStartPos: Long = channel.position()
+    private val replayCharset: Charset = detectReplayCharset(channel, initialFileStartPos, charset)
+    private var decoder: CharsetDecoder = newDecoder(charset)
     private val byteBuf: ByteBuffer
     private val buf: CharArray
 
@@ -435,8 +434,8 @@ class SeekableFileCharInput<out Span>(
                 .binarySearchBy(checkpointTargetAbs) { it.charAbs }
                 .let { if (it >= 0) it else (-it - 2).coerceAtLeast(0) }
         val cp = checkpoints[idx]
-        // Reset decoder and byte buffer
-        decoder.reset()
+        // Reset decoder and byte buffer (preserving BOM-detected byte order for checkpoints past start)
+        decoder = newDecoder(if (cp.bytePos == initialFileStartPos) initialCharset else replayCharset)
         byteBuf.clear()
         byteBuf.limit(0)
         channel.position(cp.bytePos)
@@ -571,5 +570,31 @@ class SeekableFileCharInput<out Span>(
         lastCapLine = line
         lastCapCol = column
         return s
+    }
+
+    companion object {
+        private fun newDecoder(charset: Charset): CharsetDecoder =
+            charset
+                .newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+
+        private fun detectReplayCharset(channel: FileChannel, startPos: Long, charset: Charset): Charset {
+            if (charset == java.nio.charset.StandardCharsets.UTF_16) {
+                val bom = ByteBuffer.allocate(2)
+                var read = 0
+                while (bom.hasRemaining()) {
+                    val r = channel.read(bom, startPos + read.toLong())
+                    if (r <= 0) break
+                    read += r
+                }
+                return if (read == 2 && bom.get(0) == 0xFF.toByte() && bom.get(1) == 0xFE.toByte()) {
+                    java.nio.charset.StandardCharsets.UTF_16LE
+                } else {
+                    java.nio.charset.StandardCharsets.UTF_16BE
+                }
+            }
+            return charset
+        }
     }
 }

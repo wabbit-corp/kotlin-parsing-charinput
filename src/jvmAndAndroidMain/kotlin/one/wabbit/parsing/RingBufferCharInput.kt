@@ -251,9 +251,12 @@ class RingBufferCharInput<out Span>(
 
     override fun reset(mark: CharInput.Mark) {
         mark as Mark
-        val rel = (mark.abs - baseAbs).toInt()
-        require(rel in 0..tail) { "Mark expired" }
-        head = rel
+        val relLong = mark.abs - baseAbs
+        require(relLong in 0L..tail.toLong()) { "Mark expired" }
+        if (spanFactory.hasRawText || spanFactory.hasTextMetrics) {
+            require(mark.capAbs >= baseAbs) { "Mark capture boundary expired" }
+        }
+        head = relLong.toInt()
         line = mark.line
         column = mark.col
         lastCapAbs = mark.capAbs
@@ -311,6 +314,9 @@ class RingBufferCharInput<out Span>(
     override fun capture(): Span {
         val startAbs = lastCapAbs
         val endAbs = index
+        if (spanFactory.hasRawText || spanFactory.hasTextMetrics) {
+            require(startAbs >= baseAbs) { "Capture boundary expired (outside buffer)" }
+        }
         val raw = if (spanFactory.hasRawText) buildString(startAbs, endAbs) else null
         val metrics =
             if (spanFactory.hasTextMetrics) TextSpanMetrics.of(raw ?: buildString(startAbs, endAbs))

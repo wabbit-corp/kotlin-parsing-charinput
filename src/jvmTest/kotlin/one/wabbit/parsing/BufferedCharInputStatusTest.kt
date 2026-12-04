@@ -349,6 +349,36 @@ class BufferedCharInputStatusTest {
             Files.deleteIfExists(tempLong)
         }
 
+        // UTF-16LE with BOM preserves byte order across checkpoint replay after byte 0
+        val tempUtf16 = Files.createTempFile("charinput-seekable-utf16le", ".txt")
+        try {
+            val bomAndText = byteArrayOf(0xFF.toByte(), 0xFE.toByte()) + "abcdefghijklm".toByteArray(StandardCharsets.UTF_16LE)
+            Files.write(tempUtf16, bomAndText)
+            FileChannel.open(tempUtf16, StandardOpenOption.READ).use { ch ->
+                val input =
+                    CharInput.seekable(
+                        channel = ch,
+                        charset = StandardCharsets.UTF_16,
+                        spanFactory = TextAndPosSpan.spanLike,
+                        charCapacity = 4,
+                        byteBufferSize = 32,
+                        checkpointChars = 4L,
+                    )
+                repeat(4) { input.advance() }
+                input.releaseUnmarkedPrefix() // capAbs = 4
+                repeat(3) { input.advance() } // index = 7 ('h')
+                val markAt7 = input.mark()
+                input.releaseMark(markAt7)
+                input.releaseUnmarkedPrefix()
+                input.advance() // forces eviction of capAbs=4
+                input.reset(markAt7)
+                assertEquals('h', input.current)
+                assertEquals("efg", input.capture().raw)
+            }
+        } finally {
+            Files.deleteIfExists(tempUtf16)
+        }
+
         // Overflow safety for peekStatus / peek / peekOrNull with Int.MAX_VALUE
         for (cursor in listOf(
             CharInput.ring(StringReader("ab"), TextAndPosSpan.spanLike, capacity = 4),
